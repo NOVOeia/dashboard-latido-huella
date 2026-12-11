@@ -1274,7 +1274,7 @@ function EmailsPage({dark,br,tp,ts,card}:{
   const [reviewVersion,setReviewVersion]=useState(0)
   const sendingRef=useRef(false)
   const recipientReview=useMemo(()=>audience&&sendModal?reviewAudience(audience.rows,audience.logs,segments,recipientStatus,sendModal.template):null,[audience,sendModal,segments,recipientStatus])
-  const segmentCounts=useMemo(()=>audience&&sendModal?audienceCounts(audience.rows,audience.logs,recipientStatus,sendModal.template):{},[audience,sendModal,recipientStatus])
+  const segmentCounts=useMemo<Record<string,number>>(()=>audience&&sendModal?audienceCounts(audience.rows,audience.logs,recipientStatus,sendModal.template):{},[audience,sendModal,recipientStatus])
   const visibleRecipients=(recipientReview?.records||[]).filter(r=>(r.name+' '+r.email+' '+r.company+' '+r.sources.join(' ')).toLowerCase().includes(recipientSearch.trim().toLowerCase()))
   const chosenRecipients=(recipientReview?.records||[]).filter(r=>!excludedEmails.has(r.email))
   const selectedCount=sendTarget==='single'?(emailIsValid(normalizeEmail(singleEmail))?1:0):chosenRecipients.length
