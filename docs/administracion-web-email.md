@@ -1,0 +1,7 @@
+# Administración Web y envío personalizado
+
+- Dashboard > Administración Web: editar imagen (vertical 9:16, JPG/PNG/WebP, máximo 2 MB), vigencia en hora de Colombia, texto y destino HTTPS o WhatsApp. El botón Guardar y publicar requiere una clave privada de publicación independiente. El navegador nunca recibe el hash ni la clave de servicio.
+- La página principal lee public.web_popup_config (solo SELECT para anon/authenticated). Al fallar la lectura el popup no interrumpe la web. El bucket web-popup-images admite lectura pública de imágenes y no tiene políticas de escritura para visitantes.
+- El servidor web-popup-publish usa la clave de servicio únicamente dentro de Supabase; valida el código de publicación, datos, firma de archivo y versión de la configuración. Para rotar el código: generar un código aleatorio de alta entropía y actualizar por un administrador de Supabase su SHA-256 en public.web_popup_publish_credentials (id=1). Nunca colocar el código ni el hash en el repositorio. El registro privado se provisiona aparte de la migración.
+- Emails > Nuevo email / Enviar plantilla > Envío personalizado: buscar por nombre, correo o empresa, elegir hasta 5 correos únicos y confirmar. Se personaliza y envía por separado. El envío por segmentos mantiene su funcionamiento.
+- No se modifica el login antiguo, Wompi ni las políticas de las tablas anteriores. El acceso antiguo del dashboard requiere una revisión de seguridad separada.

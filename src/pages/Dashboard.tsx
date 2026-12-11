@@ -1,5 +1,5 @@
 import { useEffect, useState, useRef, useCallback, useMemo } from 'react'
-import { SEGMENTS, LEGACY_VARS, normalizeEmail, emailIsValid, defaultSegments, buildAudience, reviewAudience, audienceCounts, requiredVariables } from '../utils/emailAudience.js'
+import { SEGMENTS, normalizeEmail, emailIsValid, defaultSegments, buildAudience, reviewAudience, audienceCounts, requiredVariables } from '../utils/emailAudience.js'
 import type { EmailRecipient } from '../utils/emailAudience.js'
 import { EmailRecipientPicker, groupedContacts, manualRecipient, MAX_PERSONAL_RECIPIENTS } from '../components/EmailRecipientPicker'
 import { WebPopupAdmin } from '../components/WebPopupAdmin'
@@ -1205,7 +1205,6 @@ const VARIABLES=[
 ]
 
 type EmailSendOutcome = {email:string;name:string;state:'accepted'|'failed'|'unknown';detail:string}
-const LEGACY_EMAIL_VARS = LEGACY_VARS
 async function readEmailPages(table:string,columns:string,options:{deleted?:boolean;templateId?:string}={}):Promise<any[]> {
   const all:any[]=[]
   const size=500
@@ -1499,7 +1498,7 @@ function EmailsPage({dark,br,tp,ts,card}:{
   const closeQuick=()=>{
     if(quickSending)return
     setQuickSend(false);setQuickResult(null);setQuickOutcomes([])
-    if(quickOutcomes.length){setQuickRecipients([]);setQuickSubject('');setQuickBody('<p>Hola {{nombre}},</p>\\n<p>Escribe tu mensaje aquí.</p>');setQuickTemplate('')}
+    if(quickOutcomes.length){setQuickRecipients([]);setQuickSubject('');setQuickBody('<p>Hola {{nombre}},</p>\n<p>Escribe tu mensaje aquí.</p>');setQuickTemplate('')}
   }
 
   const [previewLog,setPreviewLog]=useState<any|null>(null)

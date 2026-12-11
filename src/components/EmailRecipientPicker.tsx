@@ -38,7 +38,7 @@ export function EmailRecipientPicker({value,onChange,loadContacts,category,requi
  const q=searchable(query)
  const results=q.length>=2?contacts.filter(r=>!value.some(v=>v.email===r.email)&&searchable(r.name+' '+r.email+' '+r.company+' '+r.sources.join(' ')).includes(q)).slice(0,10):[]
  const manual=normalizeEmail(query)
- const canAddManual=emailIsValid(manual)&&!value.some(r=>r.email===manual)&&!contacts.some(r=>r.email===manual)
+ const canAddManual=!loading&&emailIsValid(manual)&&!value.some(r=>r.email===manual)&&!contacts.some(r=>r.email===manual)
  const add=(r:EmailRecipient)=>{if(disabled||value.length>=MAX_PERSONAL_RECIPIENTS||value.some(v=>v.email===r.email))return;onChange([...value,r]);setQuery('');setIndex(0)}
  const atMax=value.length>=MAX_PERSONAL_RECIPIENTS
  const options=[...results,...(canAddManual?[manualRecipient(manual)]:[])]
