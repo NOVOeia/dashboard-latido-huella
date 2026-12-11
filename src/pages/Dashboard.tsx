@@ -1,4 +1,6 @@
-import { useEffect, useState, useRef, useCallback } from 'react'
+import { useEffect, useState, useRef, useCallback, useMemo } from 'react'
+import { SEGMENTS, LEGACY_VARS, normalizeEmail, emailIsValid, defaultSegments, buildAudience, reviewAudience, audienceCounts } from '../utils/emailAudience.js'
+import type { EmailRecipient } from '../utils/emailAudience.js'
 import ReactDOM from 'react-dom'
 import { motion, AnimatePresence } from 'framer-motion'
 import { supabase } from '../lib/supabase'
@@ -1200,61 +1202,42 @@ const VARIABLES=[
   '{{plan_nombre}}','{{area_m2}}','{{cantidad_toldos}}'
 ]
 
-type EmailRecipient = {email:string;name:string;category:string;vars:Record<string,string>;sources:string[]}
-type RecipientReview = {records:EmailRecipient[];invalid:number;duplicates:number;previous:number}
 type EmailSendOutcome = {email:string;name:string;state:'accepted'|'failed'|'unknown';detail:string}
-const emailIsValid = (value:string) => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value)
-const normalizeEmail = (value:unknown) => String(value ?? '').trim().toLowerCase()
-const LEGACY_EMAIL_VARS = {'{{fecha_evento}}':'26 de julio de 2026','{{lugar_evento}}':'Llanogrande, Antioquia'}
-
-async function readEmailPages(table:string,columns:string,templateId?:string):Promise<any[]> {
+const LEGACY_EMAIL_VARS = LEGACY_VARS
+async function readEmailPages(table:string,columns:string,options:{deleted?:boolean;templateId?:string}={}):Promise<any[]> {
   const all:any[]=[]
   const size=500
   for(let offset=0;;offset+=size){
     let q=supabase.from(table).select(columns).order('id',{ascending:true})
-    q=templateId?q.eq('template_id',templateId):q.is('deleted_at',null)
+    if(options.templateId)q=q.eq('template_id',options.templateId)
+    if(options.deleted)q=q.is('deleted_at',null)
     const {data,error}=await q.range(offset,offset+size-1)
-    if(error) throw new Error(table+': '+error.message)
-    const rows=data||[]
-    all.push(...rows)
-    if(rows.length<size) break
+    if(error)throw new Error(table+': '+error.message)
+    const rows=data||[];all.push(...rows)
+    if(rows.length<size)break
   }
   return all
 }
-
-async function reviewEmailRecipients(template:EmailTemplate):Promise<RecipientReview> {
-  const cat=template.category
+async function loadEmailAudience(template:EmailTemplate):Promise<{rows:EmailRecipient[];logs:any[]}>{
+  const token=(template.subject+' '+template.body_html).includes('{{contract_token}}')?',contract_token':''
   const sources=[
-    {category:'5k',table:'registrations_5k',fields:'id,full_name,email,status,amount_cents,total_amount,ticket_type'},
-    {category:'stand',table:'expositor_reservations',fields:'id,email,responsible_name,brand_name,stand_id,amount_cents,stand_type,status'},
-    {category:'toldo',table:'toldos_reservations',fields:'id,email,responsible_name,brand_name,quantity,amount_cents,status'},
-    {category:'deporte',table:'sports_team_registrations',fields:'id,captain_email,captain_name,team_name,sport,player_count,amount_cents,status'},
-    {category:'sponsor',table:'sponsor_inquiries',fields:'id,email,contact_name,company_name,plan_name,amount_cents,status'},
-  ].filter(s=>cat==='general'||s.category===cat||(cat==='foodtruck'&&s.category==='stand'))
-  const [groups,priorLogs]=await Promise.all([
-    Promise.all(sources.map(async source=>({source,rows:await readEmailPages(source.table,source.fields)}))),
-    readEmailPages('email_logs','id,to_email,status',template.id)
+    {table:'registrations_5k',fields:'id,full_name,email,status,amount_cents,total_amount,ticket_type,checked_in_at'+token,deleted:true},
+    {table:'registration_attendees',fields:'id,registration_id,full_name,email,is_primary,is_minor,amount_cents'+token,deleted:false},
+    {table:'registration_pets',fields:'id,registration_id,name',deleted:true},
+    {table:'registration_pet_responsables',fields:'id,pet_id,attendee_id',deleted:false},
+    {table:'expositor_reservations',fields:'id,email,responsible_name,contact_name,brand_name,company_name,stand_id,stand_type,category,amount_cents,total_amount,status,checked_in_at,ft_total_m2'+token,deleted:true},
+    {table:'foodtruck_reservations',fields:'id,email,responsible_name,brand_name,total_amount,status,area_m2',deleted:false},
+    {table:'toldos_reservations',fields:'id,email,responsible_name,contact_name,brand_name,company_name,quantity,amount_cents,total_amount,status,checked_in_at'+token,deleted:true},
+    {table:'sponsor_inquiries',fields:'id,email,contact_name,company_name,plan_name,amount_cents,status,checked_in_at'+token,deleted:true},
+    {table:'sports_team_registrations',fields:'id,captain_email,captain_name,team_name,sport,player_count,amount_cents,status,checked_in_at'+token,deleted:true},
+    {table:'sports_team_players',fields:'id,team_id,name,email,age,birthdate'+token,deleted:true},
+    {table:'taquilla_registrations',fields:'id,email,full_name,checked_in_at',deleted:false}
+  ]
+  const [groups,logs]=await Promise.all([
+    Promise.all(sources.map(async source=>[source.table,await readEmailPages(source.table,source.fields,{deleted:source.deleted})] as const)),
+    readEmailPages('email_logs','id,to_email,status',{templateId:template.id})
   ])
-  const already=new Set(priorLogs.filter(l=>!l.status||['sent','delivered','accepted'].includes(l.status)).map(l=>normalizeEmail(l.to_email)))
-  const records=new Map<string,EmailRecipient>()
-  let invalid=0,duplicates=0,previous=0
-  const previouslyCounted=new Set<string>()
-  for(const {source,rows} of groups){
-    for(const row of rows){
-      if(cat==='foodtruck'&&!['food_truck','foodtruck'].includes(String(row.stand_type||'').toLowerCase())) continue
-      const email=normalizeEmail(row.email||row.captain_email)
-      if(!emailIsValid(email)){invalid++;continue}
-      if(already.has(email)){if(!previouslyCounted.has(email)){previous++;previouslyCounted.add(email)};continue}
-      const name=String(row.full_name||row.responsible_name||row.captain_name||row.contact_name||row.brand_name||row.company_name||'Participante')
-      const category=source.category==='stand'&&['food_truck','foodtruck'].includes(String(row.stand_type||'').toLowerCase())?'foodtruck':source.category
-      const sourceLabel=CAT_LABELS[category]||category
-      const old=records.get(email)
-      if(old){duplicates++;if(!old.sources.includes(sourceLabel))old.sources.push(sourceLabel);continue}
-      const vars:Record<string,string>={...LEGACY_EMAIL_VARS,'{{nombre}}':name,'{{email}}':email,'{{estado_pago}}':String(row.status||''),'{{monto}}':fmtCOP(row.amount_cents||row.total_amount||0),'{{tipo_registro}}':String(row.ticket_type||row.stand_type||''),'{{stand_id}}':String(row.stand_id||''),'{{cantidad_toldos}}':String(row.quantity||1),'{{nombre_equipo}}':String(row.team_name||row.captain_name||''),'{{deporte}}':String(row.sport||''),'{{num_jugadores}}':String(row.player_count||0),'{{empresa}}':String(row.company_name||''),'{{plan_nombre}}':String(row.plan_name||'')}
-      records.set(email,{email,name,category,vars,sources:[sourceLabel]})
-    }
-  }
-  return {records:[...records.values()].sort((a,b)=>a.name.localeCompare(b.name,'es')||a.email.localeCompare(b.email)),invalid,duplicates,previous}
+  return {rows:buildAudience(Object.fromEntries(groups)),logs}
 }
 
 function EmailsPage({dark,br,tp,ts,card}:{
@@ -1278,33 +1261,40 @@ function EmailsPage({dark,br,tp,ts,card}:{
   const [templateError,setTemplateError]=useState('')
   const [templateNotice,setTemplateNotice]=useState('')
   const [readError,setReadError]=useState('')
-  const [recipientReview,setRecipientReview]=useState<RecipientReview|null>(null)
+  const [audience,setAudience]=useState<{rows:EmailRecipient[];logs:any[]}|null>(null)
+  const [segments,setSegments]=useState<string[]>([])
+  const [recipientStatus,setRecipientStatus]=useState('all')
   const [recipientLoading,setRecipientLoading]=useState(false)
   const [recipientError,setRecipientError]=useState('')
   const [recipientSearch,setRecipientSearch]=useState('')
-  const [selectedEmails,setSelectedEmails]=useState<Set<string>>(new Set())
+  const [excludedEmails,setExcludedEmails]=useState<Set<string>>(new Set())
   const [authorized,setAuthorized]=useState(false)
   const [sendOutcomes,setSendOutcomes]=useState<EmailSendOutcome[]>([])
   const [progress,setProgress]=useState({done:0,total:0})
   const [reviewVersion,setReviewVersion]=useState(0)
   const sendingRef=useRef(false)
-  const visibleRecipients=(recipientReview?.records||[]).filter(r=>(r.name+' '+r.email+' '+r.sources.join(' ')).toLowerCase().includes(recipientSearch.trim().toLowerCase()))
-  const chosenRecipients=(recipientReview?.records||[]).filter(r=>selectedEmails.has(r.email))
+  const recipientReview=useMemo(()=>audience&&sendModal?reviewAudience(audience.rows,audience.logs,segments,recipientStatus,sendModal.template):null,[audience,sendModal,segments,recipientStatus])
+  const segmentCounts=useMemo(()=>audience&&sendModal?audienceCounts(audience.rows,audience.logs,recipientStatus,sendModal.template):{},[audience,sendModal,recipientStatus])
+  const visibleRecipients=(recipientReview?.records||[]).filter(r=>(r.name+' '+r.email+' '+r.company+' '+r.sources.join(' ')).toLowerCase().includes(recipientSearch.trim().toLowerCase()))
+  const chosenRecipients=(recipientReview?.records||[]).filter(r=>!excludedEmails.has(r.email))
   const selectedCount=sendTarget==='single'?(emailIsValid(normalizeEmail(singleEmail))?1:0):chosenRecipients.length
-  const canSend=!sending&&!sendResult&&selectedCount>0&&(sendTarget==='single'||(!recipientLoading&&!recipientError&&!!recipientReview&&authorized))
+  const canSend=!sending&&!sendResult&&!!sendModal?.template.is_active&&selectedCount>0&&(sendTarget==='single'||(!recipientLoading&&!recipientError&&!!recipientReview&&authorized))
+  const toggleSegment=(id:string,checked:boolean)=>{
+    setSegments(prev=>checked?(id==='all'?['all']:[...prev.filter(s=>s!=='all'&&s!==id),id]):prev.filter(s=>s!==id))
+    setAuthorized(false)
+  }
   const openSendModal=(template:EmailTemplate)=>{
     setSendModal({template});setSendTarget('single');setSingleEmail('')
     setSendResult(null);setSendOutcomes([]);setProgress({done:0,total:0})
-    setRecipientReview(null);setRecipientError('');setRecipientSearch('');setSelectedEmails(new Set());setAuthorized(false)
+    setAudience(null);setRecipientError('');setRecipientSearch('');setExcludedEmails(new Set());setAuthorized(false)
+    setSegments(defaultSegments(template.category));setRecipientStatus('all')
   }
   useEffect(()=>{
     if(!sendModal||sendTarget!=='category')return
     let active=true
-    setRecipientLoading(true);setRecipientReview(null);setRecipientError('');setAuthorized(false)
-    reviewEmailRecipients(sendModal.template).then(review=>{
-      if(!active)return
-      setRecipientReview(review);setSelectedEmails(new Set(review.records.map(r=>r.email)))
-    }).catch(error=>{if(active)setRecipientError(error instanceof Error?error.message:String(error))})
+    setRecipientLoading(true);setAudience(null);setRecipientError('');setAuthorized(false)
+    loadEmailAudience(sendModal.template).then(result=>{if(active)setAudience(result)})
+      .catch(error=>{if(active)setRecipientError(error instanceof Error?error.message:String(error))})
       .finally(()=>{if(active)setRecipientLoading(false)})
     return ()=>{active=false}
   },[sendModal,sendTarget,reviewVersion])
@@ -1374,13 +1364,14 @@ function EmailsPage({dark,br,tp,ts,card}:{
 
   const replaceVars=(html:string,data:Record<string,string>)=>{
     let r=html
-    Object.entries(data).forEach(([k,v])=>{ r=r.replace(new RegExp(k.replace(/[{}]/g,'\\$&'),'g'),v||'') })
+    Object.entries(data).forEach(([k,v])=>{ r=r.split(k).join(v||'') })
     return r
   }
 
   const sendOne=async(template:EmailTemplate,recipient:EmailRecipient):Promise<EmailSendOutcome>=>{
     const {email,name,vars}=recipient
-    const html=replaceVars(template.body_html,vars)
+    const escapeHtml=(v:string)=>v.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;')
+    const html=replaceVars(template.body_html,Object.fromEntries(Object.entries(vars).map(([key,value])=>[key,escapeHtml(value)])))
     const subject=replaceVars(template.subject,vars)
     const base={email,name}
     try {
@@ -1390,6 +1381,7 @@ function EmailsPage({dark,br,tp,ts,card}:{
         body:JSON.stringify({to:email,subject,html,from:'eventos@latidoyhuella.co',type:template.category})
       })
       const data=await res.json().catch(()=>null)
+      if(res.status>=500)return {...base,state:'unknown',detail:'HTTP '+res.status+' · Verificar Resend antes de repetir.'}
       if(!res.ok)return {...base,state:'failed',detail:String(data?.error?.message||data?.message||('HTTP '+res.status))}
       if(!data?.success||!data?.id)return {...base,state:'unknown',detail:'El servidor no devolvió una confirmación verificable.'}
       try{
@@ -1408,7 +1400,7 @@ function EmailsPage({dark,br,tp,ts,card}:{
   const handleSend=async()=>{
     if(!sendModal||!canSend||sendingRef.current)return
     const email=normalizeEmail(singleEmail)
-    const recipients:EmailRecipient[]=sendTarget==='single'?[{email,name:'Participante',category:sendModal.template.category,sources:['Prueba individual'],vars:{...LEGACY_EMAIL_VARS,'{{nombre}}':'Participante','{{email}}':email}}]:chosenRecipients
+    const recipients:EmailRecipient[]=sendTarget==='single'?[{email,name:'Participante',company:'',category:sendModal.template.category,sources:['Prueba individual'],segments:[],status:'',checkedIn:false,vars:{...LEGACY_EMAIL_VARS,'{{nombre}}':'Participante','{{email}}':email}}]:chosenRecipients
     if(!recipients.length)return
     if(!window.confirm('¿Confirmas el envío de '+recipients.length+' correo(s) desde eventos@latidoyhuella.co?'))return
     sendingRef.current=true
@@ -1490,7 +1482,7 @@ function EmailsPage({dark,br,tp,ts,card}:{
   if(editingTpl) return (
     <div>
       <div className="flex items-center gap-3 mb-5">
-        <button onClick={()=>setEditingTpl(null)} className="text-sm px-3 py-1.5 rounded-xl border hover:bg-white/5" style={{color:ts,borderColor:br}}>← Volver</button>
+        <button disabled={saving} onClick={()=>setEditingTpl(null)} className="text-sm px-3 py-1.5 rounded-xl border hover:bg-white/5" style={{color:ts,borderColor:br}}>← Volver</button>
         <h1 className="text-xl font-black" style={{color:tp}}>{isNew?'Nueva plantilla':'Editar plantilla'}</h1>
       </div>
       <div className="grid grid-cols-5 gap-5">
@@ -1538,7 +1530,7 @@ function EmailsPage({dark,br,tp,ts,card}:{
               style={{background:'linear-gradient(135deg,#00BCD4,#0097A7)'}}>
               {saving?'Guardando...':'💾 Guardar'}
             </button>
-            <button onClick={()=>setEditingTpl(null)} className="px-4 py-2.5 rounded-xl text-sm border" style={{color:ts,borderColor:br}}>Cancelar</button>
+            <button disabled={saving} onClick={()=>setEditingTpl(null)} className="px-4 py-2.5 rounded-xl text-sm border" style={{color:ts,borderColor:br}}>Cancelar</button>
           </div>
         </div>
         <div className="col-span-3">
@@ -1552,7 +1544,7 @@ function EmailsPage({dark,br,tp,ts,card}:{
           </div>
           {preview
             ?<div className="rounded-xl overflow-hidden border" style={{borderColor:br,height:'calc(100vh - 280px)'}}>
-              <iframe srcDoc={editingTpl.body_html} className="w-full h-full" style={{border:'none',background:'white'}} title="preview"/>
+              <iframe sandbox="" srcDoc={editingTpl.body_html} className="w-full h-full" style={{border:'none',background:'white'}} title="preview"/>
             </div>
             :<textarea className="w-full rounded-xl px-3 py-2.5 text-xs font-mono focus:outline-none resize-none"
               style={{background:card,border:`1px solid ${br}`,color:tp,height:'calc(100vh - 280px)'}}
@@ -1666,7 +1658,7 @@ function EmailsPage({dark,br,tp,ts,card}:{
               {/* Editor / Preview */}
               <div className="rounded-xl overflow-hidden mb-4" style={{border:'1px solid rgba(255,255,255,0.1)',height:220}}>
                 {quickMode==='preview'
-                  ?<iframe srcDoc={buildFullHtml(quickBody)} className="w-full h-full" style={{border:'none',background:'white'}} title="preview"/>
+                  ?<iframe sandbox="" srcDoc={buildFullHtml(quickBody)} className="w-full h-full" style={{border:'none',background:'white'}} title="preview"/>
                   :<textarea className="w-full h-full px-3 py-2.5 text-xs font-mono focus:outline-none resize-none"
                     style={{background:'rgba(0,0,0,0.3)',color:'#e2e8f0',border:'none'}}
                     placeholder={quickMode==='simple'?'Escribe el cuerpo del email aquí...\n\nPuedes usar HTML básico: <b>negrita</b>, <br> salto de línea, <a href="">links</a>':'HTML completo del email...'}
@@ -1725,7 +1717,7 @@ function EmailsPage({dark,br,tp,ts,card}:{
                             </div>
                           </div>
                           <div className="flex gap-2">
-                            <button onClick={()=>openSendModal(t)}
+                            <button disabled={!t.is_active} title={t.is_active?'Enviar plantilla':'Activa la plantilla antes de enviar'} onClick={()=>openSendModal(t)}
                               className="text-xs px-3 py-1.5 rounded-lg font-bold"
                               style={{background:'rgba(76,175,80,0.15)',color:'#4CAF50',border:'1px solid rgba(76,175,80,0.3)'}}>
                               📤 Enviar
@@ -1791,7 +1783,7 @@ function EmailsPage({dark,br,tp,ts,card}:{
               <button onClick={()=>setPreviewEmail(null)} className="text-gray-500 hover:text-white text-xl">×</button>
             </div>
             <div className="rounded-xl overflow-hidden" style={{maxHeight:500,overflowY:'auto'}}>
-              <iframe srcDoc={previewEmail.body_html} style={{width:'100%',minHeight:400,border:'none',borderRadius:8,background:'white'}} title="Preview email"/>
+              <iframe sandbox="" srcDoc={previewEmail.body_html} style={{width:'100%',minHeight:400,border:'none',borderRadius:8,background:'white'}} title="Preview email"/>
             </div>
           </div>
         </Modal>
@@ -1816,29 +1808,46 @@ function EmailsPage({dark,br,tp,ts,card}:{
               {sendTarget==='single'&&<input type="email" className="w-full bg-white/5 rounded-xl px-3 py-3 border border-white/10 text-sm text-white" placeholder="email@ejemplo.com" value={singleEmail} onChange={e=>setSingleEmail(e.target.value)}/>}
               <label className="flex items-center gap-2 p-3 rounded-xl border border-white/10 text-white cursor-pointer">
                 <input type="radio" checked={sendTarget==='category'} onChange={()=>setSendTarget('category')}/>
-                <span>Enviar por categoría <strong className="text-cyan-400">{CAT_LABELS[sendModal.template.category]}</strong></span>
+                <span>Crear campaña · <strong className="text-cyan-400">Elegir destinatarios</strong></span>
               </label>
               {sendTarget==='category'&&(
                 <div className="space-y-3">
                   {recipientLoading&&<p className="text-sm text-cyan-300 py-3">Consultando destinatarios de la base de datos...</p>}
                   {recipientError&&<div role="alert" className="text-sm text-red-400 rounded-xl bg-red-500/10 p-3">No se pudo verificar la lista: {recipientError} <button onClick={()=>setReviewVersion(v=>v+1)} className="underline">Reintentar</button></div>}
                   {recipientReview&&<>
-                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
-                      {[['Seleccionados',chosenRecipients.length],['Duplicados',recipientReview.duplicates],['Sin email válido',recipientReview.invalid],['Ya registrados',recipientReview.previous]].map(([label,count])=><div key={label} className="rounded-xl bg-white/5 border border-white/10 p-3"><p className="text-2xl font-black text-white">{count}</p><p className="text-xs text-gray-400">{label}</p></div>)}
+                    <div className="rounded-xl border border-white/10 p-3 space-y-3">
+                      <div className="flex items-center justify-between gap-2"><p className="font-bold text-white text-sm">1. Elige los segmentos</p><button className="text-xs text-cyan-400 underline" onClick={()=>{setSegments([]);setAuthorized(false)}}>Limpiar filtros</button></div>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                        {SEGMENTS.map(segment=><label key={segment.id} className={`flex items-center gap-2 p-2.5 rounded-lg border cursor-pointer ${segments.includes(segment.id)?'bg-cyan-500/10 border-cyan-400/40':'border-white/10 bg-white/5'}`}>
+                          <input type="checkbox" checked={segments.includes(segment.id)} onChange={e=>toggleSegment(segment.id,e.target.checked)}/>
+                          <span className="flex-1 text-xs text-white">{segment.label}</span><span className="text-xs font-bold text-cyan-300">{segmentCounts[segment.id]??0}</span>
+                        </label>)}
+                      </div>
+                      <p className="text-xs text-gray-400">Puedes combinar categorías. Los números de cada segmento son correos únicos disponibles con este filtro y plantilla; no se suman entre sí.</p>
+                      <label className="block text-sm text-white font-semibold">2. Estado del registro
+                        <select className="mt-2 w-full bg-[#202039] rounded-lg border border-white/10 px-3 py-2 text-white" value={recipientStatus} onChange={e=>{setRecipientStatus(e.target.value);setAuthorized(false)}}>
+                          <option value="all">Todos los estados</option><option value="confirmed">Pagados o confirmados</option><option value="pending">Pendientes de pago / reserva</option><option value="attended">Registro o grupo con ingreso validado</option>
+                        </select>
+                      </label>
                     </div>
-                    <p className="text-xs text-gray-400 leading-relaxed">Lista de titulares registrados en la categoría, sin eliminados, correos repetidos ni envíos anteriores registrados con esta plantilla. General reúne caminata, expositores, toldos, capitanes y patrocinadores; no incluye acompañantes ni jugadores individuales. No verifica automáticamente consentimiento ni bajas.</p>
-                    <input className="w-full bg-white/5 border border-white/10 rounded-xl px-3 py-2 text-sm text-white" placeholder="Buscar nombre, correo o categoría..." value={recipientSearch} onChange={e=>setRecipientSearch(e.target.value)}/>
+                    <p className="font-bold text-white text-sm">3. Revisa la lista final</p>
+                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                      {[['Seleccionados',chosenRecipients.length],['Duplicados',recipientReview.duplicates],['Sin email válido',recipientReview.invalid],['Envíos anteriores',recipientReview.previous]].map(([label,count])=><div key={label} className="rounded-xl bg-white/5 border border-white/10 p-3"><p className="text-2xl font-black text-white">{count}</p><p className="text-xs text-gray-400">{label}</p></div>)}
+                    </div>
+                    <p className="text-xs text-gray-400 leading-relaxed">Se incluyen los titulares, acompañantes y jugadores adultos con edad confirmada y los registros de ingreso, según los segmentos elegidos. Las mascotas se vinculan por registro y responsable. El ingreso validado puede corresponder al grupo. No se infiere autorización comercial; confirma los permisos y las bajas antes de enviar.</p>
+                    {recipientReview.missing>0&&<p className="text-xs text-amber-300">{recipientReview.missing} correos excluidos: faltan datos requeridos por la plantilla o existen registros incompatibles.</p>}
+                    <input className="w-full bg-white/5 border border-white/10 rounded-xl px-3 py-2 text-sm text-white" placeholder="Buscar nombre, empresa, correo o categoría..." value={recipientSearch} onChange={e=>setRecipientSearch(e.target.value)}/>
                     <div className="flex flex-wrap gap-3 text-xs">
-                      <button onClick={()=>{setSelectedEmails(prev=>new Set([...prev,...visibleRecipients.map(r=>r.email)]));setAuthorized(false)}} className="text-cyan-400 underline">Seleccionar resultados</button>
-                      <button onClick={()=>{setSelectedEmails(prev=>new Set([...prev].filter(email=>!visibleRecipients.some(r=>r.email===email))));setAuthorized(false)}} className="text-cyan-400 underline">Quitar resultados</button>
-                      <button onClick={()=>{setSelectedEmails(new Set());setAuthorized(false)}} className="text-gray-400 underline">Quitar todos</button>
+                      <button onClick={()=>{setExcludedEmails(prev=>new Set([...prev].filter(email=>!visibleRecipients.some(r=>r.email===email))));setAuthorized(false)}} className="text-cyan-400 underline">Seleccionar resultados</button>
+                      <button onClick={()=>{setExcludedEmails(prev=>new Set([...prev,...visibleRecipients.map(r=>r.email)]));setAuthorized(false)}} className="text-cyan-400 underline">Quitar resultados</button>
+                      <button onClick={()=>{setExcludedEmails(prev=>new Set([...prev,...recipientReview.records.map(r=>r.email)]));setAuthorized(false)}} className="text-gray-400 underline">Quitar todos</button>
                     </div>
                     <div className="max-h-56 overflow-y-auto rounded-xl border border-white/10 divide-y divide-white/10">
                       {visibleRecipients.map(r=><label key={r.email} className="flex gap-3 p-3 items-start text-white cursor-pointer hover:bg-white/5">
-                        <input type="checkbox" className="mt-1" checked={selectedEmails.has(r.email)} onChange={e=>{const checked=e.target.checked;setSelectedEmails(prev=>{const next=new Set(prev);if(checked)next.add(r.email);else next.delete(r.email);return next});setAuthorized(false)}}/>
-                        <div className="min-w-0 flex-1"><p className="text-sm font-semibold break-words">{r.name}</p><p className="text-xs text-gray-300 break-all">{r.email}</p><p className="text-xs text-cyan-300">{r.sources.join(' · ')}</p></div>
+                        <input type="checkbox" className="mt-1" checked={!excludedEmails.has(r.email)} onChange={e=>{const checked=e.target.checked;setExcludedEmails(prev=>{const next=new Set(prev);if(checked)next.delete(r.email);else next.add(r.email);return next});setAuthorized(false)}}/>
+                        <div className="min-w-0 flex-1"><p className="text-sm font-semibold break-words">{r.name}</p><p className="text-xs text-gray-300 break-all">{r.email}</p><p className="text-xs text-cyan-300">{r.sources.join(' · ')}{r.company?' · '+r.company:''}</p></div>
                       </label>)}
-                      {!visibleRecipients.length&&<p className="p-4 text-center text-sm text-gray-400">No hay destinatarios disponibles con esta búsqueda.</p>}
+                      {!visibleRecipients.length&&<p className="p-4 text-center text-sm text-gray-400">Elige un segmento o modifica los filtros para ver destinatarios.</p>}
                     </div>
                     <p className="text-xs text-gray-400">Se muestran {visibleRecipients.length} de {recipientReview.records.length} correos únicos disponibles.</p>
                     <label className="flex items-start gap-2 rounded-xl bg-amber-500/10 border border-amber-500/20 p-3 text-xs text-amber-200"><input className="mt-0.5" type="checkbox" checked={authorized} onChange={e=>setAuthorized(e.target.checked)}/>Confirmo que revisé la lista, tengo autorización para enviar estas comunicaciones a los contactos seleccionados y excluí las solicitudes de baja.</label>
