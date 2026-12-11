@@ -8,6 +8,7 @@ import { CommunityGallery } from '../components/CommunityGallery'
 import { activities, eventPhotos } from '../data'
 import { supabase } from '../../utils/supabase'
 import { PetRegistrationModal } from '../../components/PetRegistrationModal'
+import { DogPilatesPopup } from '../components/DogPilatesPopup'
 
 const ROTATING_PHRASES = ['el amor por las mascotas','la protección animal','experiencias en familia','comunidad con propósito']
 const fadeUp = { hidden:{opacity:0,y:40}, show:{opacity:1,y:0,transition:{duration:0.7,ease:'easeOut'}} }
@@ -186,6 +187,7 @@ export function MovementHomePage() {
 
   return (
     <>
+      <DogPilatesPopup />
       {/* ── HERO ────────────────────────────────────────────── */}
       <section className="relative min-h-screen flex flex-col justify-center overflow-hidden bg-[#08155f] pt-20">
         {/* Background slideshow */}
