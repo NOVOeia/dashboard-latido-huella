@@ -1,6 +1,8 @@
 import { useEffect, useState, useRef, useCallback, useMemo } from 'react'
-import { SEGMENTS, LEGACY_VARS, normalizeEmail, emailIsValid, defaultSegments, buildAudience, reviewAudience, audienceCounts } from '../utils/emailAudience.js'
+import { SEGMENTS, LEGACY_VARS, normalizeEmail, emailIsValid, defaultSegments, buildAudience, reviewAudience, audienceCounts, requiredVariables } from '../utils/emailAudience.js'
 import type { EmailRecipient } from '../utils/emailAudience.js'
+import { EmailRecipientPicker, groupedContacts, manualRecipient, MAX_PERSONAL_RECIPIENTS } from '../components/EmailRecipientPicker'
+import { WebPopupAdmin } from '../components/WebPopupAdmin'
 import ReactDOM from 'react-dom'
 import { motion, AnimatePresence } from 'framer-motion'
 import { supabase } from '../lib/supabase'
@@ -19,7 +21,7 @@ interface SportTeam { id:string;created_at:string;sport:string;category:string|n
 interface SportPlayer { id:string;team_id:string;player_index:number;is_captain:boolean;name:string;age:number|null;cedula:string|null;ti:string|null;email:string|null;phone:string|null;responsable_name:string|null;responsable_phone:string|null }
 interface AdminUser { id:string;created_at:string;full_name:string;email:string;password_hash:string;role:string;is_active:boolean }
 
-type Page = 'home'|'5k'|'mascotas'|'comercial'|'deportes'|'patrocinadores'|'marcas'|'pagos'|'emails'|'admin'|'dev'|'papelera'
+type Page = 'web'|'home'|'5k'|'mascotas'|'comercial'|'deportes'|'patrocinadores'|'marcas'|'pagos'|'emails'|'admin'|'dev'|'papelera'
 
 // ─── CONSTANTES ───────────────────────────────────────────────────────────────
 const PM = ['wompi','efectivo','transferencia']
@@ -1218,7 +1220,7 @@ async function readEmailPages(table:string,columns:string,options:{deleted?:bool
   }
   return all
 }
-async function loadEmailAudience(template:EmailTemplate):Promise<{rows:EmailRecipient[];logs:any[]}>{
+async function loadEmailAudience(template:Pick<EmailTemplate,'id'|'subject'|'body_html'>,includeLogs=true):Promise<{rows:EmailRecipient[];logs:any[]}>{
   const token=(template.subject+' '+template.body_html).includes('{{contract_token}}')?',contract_token':''
   const sources=[
     {table:'registrations_5k',fields:'id,full_name,email,status,amount_cents,total_amount,ticket_type,checked_in_at'+token,deleted:true},
@@ -1235,11 +1237,31 @@ async function loadEmailAudience(template:EmailTemplate):Promise<{rows:EmailReci
   ]
   const [groups,logs]=await Promise.all([
     Promise.all(sources.map(async source=>[source.table,await readEmailPages(source.table,source.fields,{deleted:source.deleted})] as const)),
-    readEmailPages('email_logs','id,to_email,status',{templateId:template.id})
+    includeLogs&&template.id?readEmailPages('email_logs','id,to_email,status',{templateId:template.id}):Promise.resolve([])
   ])
   return {rows:buildAudience(Object.fromEntries(groups)),logs}
 }
 
+async function preparePersonalRecipients(selected:EmailRecipient[],template:EmailTemplate):Promise<EmailRecipient[]> {
+ if(!selected.length||selected.length>MAX_PERSONAL_RECIPIENTS||new Set(selected.map(r=>normalizeEmail(r.email))).size!==selected.length||selected.some(r=>!emailIsValid(normalizeEmail(r.email))))throw new Error('Selecciona entre uno y cinco destinatarios válidos y diferentes.')
+ const required=requiredVariables(template)
+ const registered=selected.some(r=>!r.sources.includes('Correo manual'))
+ const directory=registered?groupedContacts((await loadEmailAudience(template,false)).rows,template.category,required):[]
+ return selected.map(r=>{
+  if(r.sources.includes('Correo manual')){
+   const recipient=manualRecipient(r.email)
+   for(const variable of required)if(!recipient.vars[variable])recipient.vars[variable]='[Dato de prueba]'
+   return recipient
+  }
+  const current=directory.find(c=>c.email===r.email)
+  if(!current)throw new Error('El contacto '+r.email+' ya no está disponible. Revisa los destinatarios.')
+  const specific=required.some(v=>!['{{nombre}}','{{email}}','{{fecha_evento}}','{{lugar_evento}}'].includes(v))
+  if(specific&&template.category!=='general'&&current.category!==template.category&&!(template.category==='stand'&&current.category==='foodtruck'))throw new Error('El contacto '+current.email+' no corresponde a la categoría de esta plantilla.')
+  const missing=required.filter(v=>!current.vars[v])
+  if(missing.length)throw new Error('Faltan datos o hay registros incompatibles de '+current.name+': '+missing.join(', ')+'. Revisa el contacto o usa una plantilla general.')
+  return current
+ })
+}
 function EmailsPage({dark,br,tp,ts,card}:{
   dark:boolean;br:string;tp:string;ts:string;card:string;
 }) {
@@ -1253,7 +1275,7 @@ function EmailsPage({dark,br,tp,ts,card}:{
   const [sending,setSending]=useState(false)
   const [sendModal,setSendModal]=useState<{template:EmailTemplate}|null>(null)
   const [sendTarget,setSendTarget]=useState<'category'|'single'>('category')
-  const [singleEmail,setSingleEmail]=useState('')
+  const [singleRecipients,setSingleRecipients]=useState<EmailRecipient[]>([])
   const [fromEmail,setFromEmail]=useState('eventos@latidoyhuella.co')
   const [sendResult,setSendResult]=useState<{ok:boolean;msg:string}|null>(null)
   const [activeTab,setActiveTab]=useState<'plantillas'|'historial'>('plantillas')
@@ -1277,14 +1299,15 @@ function EmailsPage({dark,br,tp,ts,card}:{
   const segmentCounts=useMemo<Record<string,number>>(()=>audience&&sendModal?audienceCounts(audience.rows,audience.logs,recipientStatus,sendModal.template):{},[audience,sendModal,recipientStatus])
   const visibleRecipients=(recipientReview?.records||[]).filter(r=>(r.name+' '+r.email+' '+r.company+' '+r.sources.join(' ')).toLowerCase().includes(recipientSearch.trim().toLowerCase()))
   const chosenRecipients=(recipientReview?.records||[]).filter(r=>!excludedEmails.has(r.email))
-  const selectedCount=sendTarget==='single'?(emailIsValid(normalizeEmail(singleEmail))?1:0):chosenRecipients.length
+  const selectedCount=sendTarget==='single'?singleRecipients.length:chosenRecipients.length
+  const loadSingleContacts=useCallback(async()=>sendModal?(await loadEmailAudience(sendModal.template,false)).rows:[],[sendModal])
   const canSend=!sending&&!sendResult&&!!sendModal?.template.is_active&&selectedCount>0&&(sendTarget==='single'||(!recipientLoading&&!recipientError&&!!recipientReview&&authorized))
   const toggleSegment=(id:string,checked:boolean)=>{
     setSegments(prev=>checked?(id==='all'?['all']:[...prev.filter(s=>s!=='all'&&s!==id),id]):prev.filter(s=>s!==id))
     setAuthorized(false)
   }
   const openSendModal=(template:EmailTemplate)=>{
-    setSendModal({template});setSendTarget('single');setSingleEmail('')
+    setSendModal({template});setSendTarget('single');setSingleRecipients([])
     setSendResult(null);setSendOutcomes([]);setProgress({done:0,total:0})
     setAudience(null);setRecipientError('');setRecipientSearch('');setExcludedEmails(new Set());setAuthorized(false)
     setSegments(defaultSegments(template.category));setRecipientStatus('all')
@@ -1368,7 +1391,7 @@ function EmailsPage({dark,br,tp,ts,card}:{
     return r
   }
 
-  const sendOne=async(template:EmailTemplate,recipient:EmailRecipient):Promise<EmailSendOutcome>=>{
+  const sendOne=async(template:EmailTemplate,recipient:EmailRecipient,sender='eventos@latidoyhuella.co',manual=false):Promise<EmailSendOutcome>=>{
     const {email,name,vars}=recipient
     const escapeHtml=(v:string)=>v.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;')
     const html=replaceVars(template.body_html,Object.fromEntries(Object.entries(vars).map(([key,value])=>[key,escapeHtml(value)])))
@@ -1378,7 +1401,7 @@ function EmailsPage({dark,br,tp,ts,card}:{
       const res=await fetch(`${import.meta.env.VITE_SUPABASE_URL}/functions/v1/send-email`,{
         method:'POST',
         headers:{'Authorization':`Bearer ${import.meta.env.VITE_SUPABASE_ANON_KEY}`,'Content-Type':'application/json'},
-        body:JSON.stringify({to:email,subject,html,from:'eventos@latidoyhuella.co',type:template.category})
+        body:JSON.stringify({to:email,subject,html,from:sender,type:manual?'manual':template.category})
       })
       const data=await res.json().catch(()=>null)
       if(res.status>=500)return {...base,state:'unknown',detail:'HTTP '+res.status+' · Verificar Resend antes de repetir.'}
@@ -1386,7 +1409,7 @@ function EmailsPage({dark,br,tp,ts,card}:{
       if(!data?.success||!data?.id)return {...base,state:'unknown',detail:'El servidor no devolvió una confirmación verificable.'}
       try{
         const {error}=await supabase.from('email_logs').insert({
-          template_id:template.id,template_name:template.name,to_email:email,to_name:name,category:template.category,subject,body_html:html,status:'sent',sent_at:new Date().toISOString()
+          template_id:template.id||null,template_name:template.name,to_email:email,to_name:name,category:manual?'general':template.category,subject,body_html:html,status:'sent',sent_at:new Date().toISOString()
         })
         return {...base,state:'accepted',detail:error?'Resend ID '+data.id+' · Error de historial: '+error.message:'Resend ID '+data.id}
       }catch(error){
@@ -1399,28 +1422,26 @@ function EmailsPage({dark,br,tp,ts,card}:{
 
   const handleSend=async()=>{
     if(!sendModal||!canSend||sendingRef.current)return
-    const email=normalizeEmail(singleEmail)
-    const recipients:EmailRecipient[]=sendTarget==='single'?[{email,name:'Participante',company:'',category:sendModal.template.category,sources:['Prueba individual'],segments:[],status:'',checkedIn:false,vars:{...LEGACY_EMAIL_VARS,'{{nombre}}':'Participante','{{email}}':email}}]:chosenRecipients
-    if(!recipients.length)return
-    if(!window.confirm('¿Confirmas el envío de '+recipients.length+' correo(s) desde eventos@latidoyhuella.co?'))return
     sendingRef.current=true
-    setSending(true);setSendResult(null);setSendOutcomes([]);setProgress({done:0,total:recipients.length})
+    setSending(true);setSendResult(null);setSendOutcomes([]);setProgress({done:0,total:0})
     const outcomes:EmailSendOutcome[]=[]
     try{
+      const recipients=sendTarget==='single'?await preparePersonalRecipients(singleRecipients,sendModal.template):chosenRecipients
+      if(!recipients.length)return
+      const note=sendTarget==='single'&&recipients.some(r=>r.sources.includes('Correo manual'))?' Los correos externos usarán datos de prueba si no tienen variables del registro.':''
+      if(!window.confirm('¿Confirmas el envío de '+recipients.length+' correo(s) desde eventos@latidoyhuella.co?'+note))return
+      setProgress({done:0,total:recipients.length})
       for(const recipient of recipients){
         const outcome=await sendOne(sendModal.template,recipient)
-        outcomes.push(outcome)
-        setSendOutcomes([...outcomes]);setProgress({done:outcomes.length,total:recipients.length})
-        // Keep within a conservative provider request rate. Never auto-retry an ambiguous send.
+        outcomes.push(outcome);setSendOutcomes([...outcomes]);setProgress({done:outcomes.length,total:recipients.length})
         if(outcomes.length<recipients.length)await new Promise(resolve=>setTimeout(resolve,650))
       }
       const accepted=outcomes.filter(o=>o.state==='accepted').length
       const failed=outcomes.filter(o=>o.state==='failed').length
       const unknown=outcomes.filter(o=>o.state==='unknown').length
       setSendResult({ok:accepted===recipients.length,msg:accepted+' aceptados por Resend · '+failed+' rechazados · '+unknown+' sin confirmar. La aceptación no garantiza la entrega.'})
-    }finally{
-      sendingRef.current=false;setSending(false);void loadAll()
-    }
+    }catch(error){setSendResult({ok:false,msg:error instanceof Error?error.message:String(error)})}
+    finally{sendingRef.current=false;setSending(false);void loadAll()}
   }
 
   const downloadSendReport=()=>{
@@ -1432,48 +1453,53 @@ function EmailsPage({dark,br,tp,ts,card}:{
   }
 
   const [quickSend,setQuickSend]=useState(false)
-  const [quickEmail,setQuickEmail]=useState('')
+  const [quickRecipients,setQuickRecipients]=useState<EmailRecipient[]>([])
   const [quickSubject,setQuickSubject]=useState('')
   const [quickBody,setQuickBody]=useState('<p>Hola {{nombre}},</p>\n<p>Escribe tu mensaje aquí.</p>')
   const [quickTemplate,setQuickTemplate]=useState('')
   const [quickMode,setQuickMode]=useState<'simple'|'html'|'preview'>('simple')
   const [quickSending,setQuickSending]=useState(false)
   const [quickResult,setQuickResult]=useState<{ok:boolean;msg:string}|null>(null)
+  const [quickOutcomes,setQuickOutcomes]=useState<EmailSendOutcome[]>([])
+  const quickSource=templates.find(t=>t.id===quickTemplate)
+  const quickRequired=requiredVariables({category:quickSource?.category||'general',subject:quickSubject,body_html:quickBody})
+  const quickNeedsToken=quickRequired.includes('{{contract_token}}')
+  const loadQuickContacts=useCallback(async()=>(await loadEmailAudience({id:'',subject:'',body_html:quickNeedsToken?'{{contract_token}}':''},false)).rows,[quickNeedsToken])
+  useEffect(()=>{if(!quickSending)return;const warn=(e:BeforeUnloadEvent)=>{e.preventDefault();e.returnValue=''};window.addEventListener('beforeunload',warn);return()=>window.removeEventListener('beforeunload',warn)},[quickSending])
 
   const EMAIL_HEADER=`<div style="font-family:Arial,sans-serif;max-width:600px;margin:0 auto;background:#0D1B6E;border-radius:16px 16px 0 0;padding:24px;text-align:center"><img src="https://assets.cdn.filesafe.space/fSGKFAskjzH7pBxfOSIj/media/6a0b45bdc474827cc4087698.png" style="height:50px" alt="Latido y Huella"/></div><div style="font-family:Arial,sans-serif;max-width:600px;margin:0 auto;background:white;padding:32px">`
   const EMAIL_FOOTER=`</div><div style="font-family:Arial,sans-serif;max-width:600px;margin:0 auto;background:#0D1B6E;border-radius:0 0 16px 16px;padding:16px;text-align:center"><p style="color:rgba(255,255,255,0.5);font-size:11px;margin:0">Latido y Huella · 26 Jul 2026 · Llanogrande, Antioquia</p></div>`
 
   const buildFullHtml=(body:string)=>{
     // Si el HTML ya tiene su propio header con el logo, no agregar otro
-    const alreadyHasHeader = body.includes('6a0b45bdc474827cc4087698') || body.includes('background:#0D1B6E')
+    const alreadyHasHeader = /<!doctype\s+html|<html[\s>]/i.test(body) || body.includes('6a0b45bdc474827cc4087698') || body.includes('background:#0D1B6E')
     if(alreadyHasHeader) return body
     return `${EMAIL_HEADER}${body}${EMAIL_FOOTER}`
   }
 
   const handleQuickSend=async()=>{
-    if(!quickEmail||!quickSubject) return
-    setQuickSending(true)
-    const fullHtml=buildFullHtml(quickBody)
-    try {
-      const res=await fetch(`${import.meta.env.VITE_SUPABASE_URL}/functions/v1/send-email`,{
-        method:'POST',
-        headers:{'Authorization':`Bearer ${import.meta.env.VITE_SUPABASE_ANON_KEY}`,'Content-Type':'application/json'},
-        body:JSON.stringify({to:quickEmail,subject:quickSubject,html:fullHtml,from:fromEmail,type:'manual'})
-      })
-      if(res.ok){
-        const tpl=templates.find(t=>t.id===quickTemplate)
-        await supabase.from('email_logs').insert({
-          template_id:tpl?.id||null,template_name:tpl?.name||'Email manual',
-          to_email:quickEmail,to_name:quickEmail,category:'general',subject:quickSubject,body_html:fullHtml
-        })
-        setQuickResult({ok:true,msg:'✅ Email enviado'})
-        loadAll()
-        setTimeout(()=>{setQuickSend(false);setQuickResult(null);setQuickEmail('');setQuickSubject('');setQuickBody('<p>Hola {{nombre}},</p>\n<p>Escribe tu mensaje aquí.</p>');setQuickTemplate('')},2000)
-      } else {
-        setQuickResult({ok:false,msg:'⚠️ Error al enviar'})
+    if(!quickRecipients.length||quickRecipients.length>MAX_PERSONAL_RECIPIENTS||!quickSubject.trim()||!quickBody.trim()||quickSending||quickResult||sendingRef.current)return
+    sendingRef.current=true;setQuickSending(true);setQuickResult(null);setQuickOutcomes([])
+    const outcomes:EmailSendOutcome[]=[]
+    try{
+      const tpl:EmailTemplate={id:quickSource?.id||'',name:quickSource?.name||'Email manual',category:quickSource?.category||'general',subject:quickSubject,body_html:buildFullHtml(quickBody),is_active:true,created_at:'',updated_at:''}
+      const recipients=await preparePersonalRecipients(quickRecipients,tpl)
+      const note=recipients.some(r=>r.sources.includes('Correo manual'))?' Los correos externos usarán datos de prueba si faltan variables del registro.':''
+      if(!window.confirm('¿Confirmas el envío de '+recipients.length+' correo(s) desde '+fromEmail+'?'+note))return
+      for(const recipient of recipients){
+        const outcome=await sendOne(tpl,recipient,fromEmail,true)
+        outcomes.push(outcome);setQuickOutcomes([...outcomes])
+        if(outcomes.length<recipients.length)await new Promise(resolve=>setTimeout(resolve,650))
       }
-    } catch { setQuickResult({ok:false,msg:'⚠️ Error de conexión'}) }
-    setQuickSending(false)
+      const accepted=outcomes.filter(o=>o.state==='accepted').length
+      setQuickResult({ok:accepted===recipients.length,msg:accepted+' aceptados por Resend · '+outcomes.filter(o=>o.state==='failed').length+' rechazados · '+outcomes.filter(o=>o.state==='unknown').length+' sin confirmar.'})
+    }catch(error){setQuickResult({ok:false,msg:error instanceof Error?error.message:String(error)})}
+    finally{sendingRef.current=false;setQuickSending(false);void loadAll()}
+  }
+  const closeQuick=()=>{
+    if(quickSending)return
+    setQuickSend(false);setQuickResult(null);setQuickOutcomes([])
+    if(quickOutcomes.length){setQuickRecipients([]);setQuickSubject('');setQuickBody('<p>Hola {{nombre}},</p>\\n<p>Escribe tu mensaje aquí.</p>');setQuickTemplate('')}
   }
 
   const [previewLog,setPreviewLog]=useState<any|null>(null)
@@ -1583,7 +1609,7 @@ function EmailsPage({dark,br,tp,ts,card}:{
       {quickSend&&(
         <div className="fixed inset-0 z-50 flex items-end justify-center p-4" style={{background:'rgba(0,0,0,0.7)',backdropFilter:'blur(8px)'}}>
           <motion.div initial={{y:100,opacity:0}} animate={{y:0,opacity:1}} exit={{y:100,opacity:0}}
-            className="w-full rounded-2xl overflow-hidden shadow-2xl"
+            className="w-full rounded-2xl overflow-y-auto shadow-2xl max-h-[calc(100dvh-32px)]"
             style={{maxWidth:760,background:'#0D1B6E',border:'1px solid rgba(0,188,212,0.2)'}}>
             {/* Header del composer */}
             <div className="flex items-center justify-between px-5 py-3" style={{background:'rgba(0,188,212,0.15)',borderBottom:'1px solid rgba(0,188,212,0.2)'}}>
@@ -1591,17 +1617,15 @@ function EmailsPage({dark,br,tp,ts,card}:{
                 <img src="https://assets.cdn.filesafe.space/fSGKFAskjzH7pBxfOSIj/media/6a0b45bdc474827cc4087698.png" style={{height:28,objectFit:'contain'}} alt="Logo"/>
                 <span className="font-bold text-sm text-white">Nuevo email</span>
               </div>
-              <button onClick={()=>{setQuickSend(false);setQuickResult(null)}} className="text-gray-400 hover:text-white text-xl">×</button>
+              <button onClick={closeQuick} disabled={quickSending} className="text-gray-400 hover:text-white text-xl disabled:opacity-50">×</button>
             </div>
 
             <div className="p-5">
               {/* Campos Para / Asunto / Remitente */}
-              <div className="space-y-2 mb-4">
-                <div className="flex items-center gap-3 pb-2" style={{borderBottom:'1px solid rgba(255,255,255,0.08)'}}>
+              <fieldset disabled={quickSending||!!quickResult} className="space-y-2 mb-4">
+                <div className="flex items-start gap-3 pb-2" style={{borderBottom:'1px solid rgba(255,255,255,0.08)'}}>
                   <span className="text-xs font-bold w-16 text-right" style={{color:'rgba(255,255,255,0.4)'}}>Para</span>
-                  <input className="flex-1 bg-transparent text-sm focus:outline-none text-white placeholder-gray-500"
-                    placeholder="email@ejemplo.com"
-                    value={quickEmail} onChange={e=>setQuickEmail(e.target.value)}/>
+                  <EmailRecipientPicker value={quickRecipients} onChange={setQuickRecipients} loadContacts={loadQuickContacts} category={quickSource?.category||'general'} required={quickRequired} disabled={quickSending||!!quickResult}/>
                 </div>
                 <div className="flex items-center gap-3 pb-2" style={{borderBottom:'1px solid rgba(255,255,255,0.08)'}}>
                   <span className="text-xs font-bold w-16 text-right" style={{color:'rgba(255,255,255,0.4)'}}>Asunto</span>
@@ -1631,7 +1655,7 @@ function EmailsPage({dark,br,tp,ts,card}:{
                     ))}
                   </select>
                 </div>
-              </div>
+              </fieldset>
 
               {/* Toolbar modos */}
               <div className="flex items-center justify-between mb-2">
@@ -1646,7 +1670,7 @@ function EmailsPage({dark,br,tp,ts,card}:{
                 </div>
                 <div className="flex gap-1 flex-wrap">
                   {['{{nombre}}','{{fecha_evento}}','{{lugar_evento}}','{{monto}}'].map(v=>(
-                    <button key={v} onClick={()=>setQuickBody(b=>b+v)}
+                    <button key={v} disabled={quickSending||!!quickResult} onClick={()=>setQuickBody(b=>b+v)}
                       className="text-xs px-1.5 py-0.5 rounded font-mono hover:opacity-80"
                       style={{background:'rgba(0,188,212,0.1)',color:'#00BCD4',border:'1px solid rgba(0,188,212,0.2)'}}>
                       {v}
@@ -1662,7 +1686,7 @@ function EmailsPage({dark,br,tp,ts,card}:{
                   :<textarea className="w-full h-full px-3 py-2.5 text-xs font-mono focus:outline-none resize-none"
                     style={{background:'rgba(0,0,0,0.3)',color:'#e2e8f0',border:'none'}}
                     placeholder={quickMode==='simple'?'Escribe el cuerpo del email aquí...\n\nPuedes usar HTML básico: <b>negrita</b>, <br> salto de línea, <a href="">links</a>':'HTML completo del email...'}
-                    value={quickBody} onChange={e=>setQuickBody(e.target.value)}/>
+                    value={quickBody} disabled={quickSending||!!quickResult} onChange={e=>setQuickBody(e.target.value)}/>
                 }
               </div>
 
@@ -1673,12 +1697,14 @@ function EmailsPage({dark,br,tp,ts,card}:{
 
               {quickResult&&<div className={`mb-4 text-xs rounded-xl px-3 py-2.5 font-medium ${quickResult.ok?'bg-emerald-500/15 text-emerald-400':'bg-amber-500/15 text-amber-400'}`}>{quickResult.msg}</div>}
 
+              {!!quickOutcomes.length&&<div className="mb-3 max-h-32 overflow-y-auto rounded-xl border border-white/10 divide-y divide-white/10">{quickOutcomes.map(o=><div key={o.email} className="px-3 py-2 text-xs text-white"><p className="break-all font-bold">{o.email}</p><p className={o.state==='accepted'?'text-emerald-300':'text-amber-300'}>{o.state==='accepted'?'Aceptado por Resend':o.state==='failed'?'Rechazado':'Sin confirmar'}</p><p className="text-gray-300 break-all">{o.detail}</p></div>)}</div>}
+              {quickResult&&!quickOutcomes.length&&<button type="button" className="mb-3 text-xs underline text-cyan-200" onClick={()=>setQuickResult(null)}>Corregir destinatarios y volver a intentar</button>}
               <div className="flex gap-2 justify-end">
-                <button onClick={()=>{setQuickSend(false);setQuickResult(null)}} className="px-4 py-2 rounded-xl text-sm border" style={{color:'rgba(255,255,255,0.5)',borderColor:'rgba(255,255,255,0.1)'}}>Cancelar</button>
-                <button onClick={handleQuickSend} disabled={quickSending||!quickEmail||!quickSubject}
+                <button onClick={closeQuick} disabled={quickSending} className="px-4 py-2 rounded-xl text-sm border" style={{color:'rgba(255,255,255,0.5)',borderColor:'rgba(255,255,255,0.1)'}}>Cancelar</button>
+                <button onClick={handleQuickSend} disabled={quickSending||!!quickResult||!quickRecipients.length||!quickSubject.trim()||!quickBody.trim()}
                   className="px-6 py-2 rounded-xl text-sm font-bold text-white disabled:opacity-50 flex items-center gap-2"
                   style={{background:'linear-gradient(135deg,#00BCD4,#0097A7)'}}>
-                  {quickSending?'Enviando...':'📤 Enviar'}
+                  {quickSending?'Enviando '+quickOutcomes.length+' / '+quickRecipients.length+'...':'📤 Enviar a '+quickRecipients.length}
                 </button>
               </div>
             </div>
@@ -1803,9 +1829,9 @@ function EmailsPage({dark,br,tp,ts,card}:{
             <fieldset disabled={sending||!!sendResult} className="space-y-2">
               <label className="flex items-center gap-2 p-3 rounded-xl border border-white/10 text-white cursor-pointer">
                 <input type="radio" checked={sendTarget==='single'} onChange={()=>{setSendTarget('single');setAuthorized(false)}}/>
-                <span>Enviar a un email específico (prueba)</span>
+                <span>Envío personalizado (hasta 5 destinatarios)</span>
               </label>
-              {sendTarget==='single'&&<input type="email" className="w-full bg-white/5 rounded-xl px-3 py-3 border border-white/10 text-sm text-white" placeholder="email@ejemplo.com" value={singleEmail} onChange={e=>setSingleEmail(e.target.value)}/>}
+              {sendTarget==='single'&&<EmailRecipientPicker value={singleRecipients} onChange={setSingleRecipients} loadContacts={loadSingleContacts} category={sendModal.template.category} required={requiredVariables(sendModal.template)} disabled={sending||!!sendResult}/>}
               <label className="flex items-center gap-2 p-3 rounded-xl border border-white/10 text-white cursor-pointer">
                 <input type="radio" checked={sendTarget==='category'} onChange={()=>setSendTarget('category')}/>
                 <span>Crear campaña · <strong className="text-cyan-400">Elegir destinatarios</strong></span>
@@ -2316,6 +2342,7 @@ export function Dashboard() {
     {id:'marcas',icon:'🖼',label:'Marcas & Logos',count:publicSponsors.length},
     {id:'pagos',icon:'💳',label:'Pagos'},
     {id:'emails',icon:'📧',label:'Emails'},
+    {id:'web',icon:'🌐',label:'Administración Web'},
     {id:'staff',icon:'📱',label:'Validador QR'},
     null,
     {id:'admin',icon:'👥',label:'Administración'},
@@ -3246,6 +3273,7 @@ export function Dashboard() {
                 )}
 
                 {page==='emails'&&<EmailsPage dark={dark} br={br} tp={tp} ts={ts} card={card}/>}
+                {page==='web'&&<WebPopupAdmin br={br} tp={tp} ts={ts} card={card}/>}
                 {page==='staff'&&<StaffPage user={authUser} dark={dark} br={br} tp={tp} ts={ts} card={card}/>}
                 {page==='papelera'&&<PapeleraPage dark={dark} br={br} tp={tp} ts={ts} card={card} onHardDelete={(r:any,t:string)=>setHardDeleteM({record:r,table:t})} onRestore={fetchAll}/>}
 
