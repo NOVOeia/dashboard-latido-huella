@@ -4,7 +4,7 @@ const BUCKET = 'web-popup-images';
 const MAX = 2097152;
 const headers = {apikey:SERVICE,Authorization:'Bearer '+SERVICE};
 const allowedOrigin = (origin:string) => /^https:\/\/(?:[a-z0-9-]+\.)?latidoyhuella\.(?:co|com)$/.test(origin) || /^https:\/\/(?:[a-z0-9-]+--)?admin-latidoyhuella\.netlify\.app$/.test(origin);
-const cors = (origin:string) => ({'Access-Control-Allow-Origin':allowedOrigin(origin)?origin:'https://admin-latidoyhuella.netlify.app','Access-Control-Allow-Methods':'POST, OPTIONS','Access-Control-Allow-Headers':'authorization, apikey, content-type, x-client-info, x-popup-key','Vary':'Origin','Cache-Control':'no-store'});
+const cors = (origin:string) => ({'Access-Control-Allow-Origin':allowedOrigin(origin)?origin:'https://admin-latidoyhuella.netlify.app','Access-Control-Allow-Methods':'POST, OPTIONS','Access-Control-Allow-Headers':'authorization, apikey, content-type, x-client-info, x-dashboard-session','Vary':'Origin','Cache-Control':'no-store'});
 const reply = (origin:string,body:unknown,status=200) => new Response(JSON.stringify(body),{status,headers:{...cors(origin),'Content-Type':'application/json; charset=utf-8'}});
 const isHttps=(s:string)=>{try{const u=new URL(s);return u.protocol==='https:'&&!u.username&&!u.password}catch{return false}};
 const isImageUrl=(s:string)=>isHttps(s)||/^\/[a-zA-Z0-9_./-]+\.(?:jpe?g|png|webp)$/i.test(s)&&!s.startsWith('//')&&!s.includes('..');
@@ -17,16 +17,15 @@ Deno.serve(async req=>{
  if(req.method!=='POST')return reply(origin,{error:'Método no permitido'},405);
  if(origin&&!allowedOrigin(origin))return reply(origin,{error:'Origen no autorizado'},403);
  if(!BASE||!SERVICE)return reply(origin,{error:'Servicio no configurado'},503);
- const key=req.headers.get('x-popup-key')||'';
- if(key.length<32||key.length>128)return reply(origin,{error:'Clave de publicación incorrecta'},403);
+ const token=req.headers.get('x-dashboard-session')||'';
+ if(!/^[a-f0-9]{64}$/.test(token))return reply(origin,{error:'Tu sesión ha caducado. Vuelve a ingresar al dashboard.'},401);
  try{
-  const check=await fetch(BASE+'/rest/v1/web_popup_publish_credentials?id=eq.1&select=key_sha256',{headers});
+  const tokenHash=Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(token)))).map(b=>b.toString(16).padStart(2,'0')).join('');
+  const check=await fetch(BASE+'/rest/v1/rpc/dashboard_admin_session_user',{method:'POST',headers:{...headers,'Content-Type':'application/json'},body:JSON.stringify({p_token_hash:tokenHash})});
   if(!check.ok)return reply(origin,{error:'No se pudo verificar el permiso'},503);
-  const expected=(await check.json())[0]?.key_sha256;
-  const actual=Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(key)))).map(b=>b.toString(16).padStart(2,'0')).join('');
-  let diff=typeof expected==='string'?expected.length^actual.length:1;
-  for(let i=0;i<64;i++)diff|=actual.charCodeAt(i)^(typeof expected==='string'?(expected.charCodeAt(i)||0):0);
-  if(diff!==0)return reply(origin,{error:'Clave de publicación incorrecta'},403);
+  const user=await check.json();
+  if(!user)return reply(origin,{error:'Tu sesión ha caducado. Vuelve a ingresar al dashboard.'},401);
+  if(!['admin','super_admin'].includes(user.role))return reply(origin,{error:'Tu usuario no tiene permiso para publicar'},403);
   if(Number(req.headers.get('content-length')||0)>3000000)return reply(origin,{error:'Imagen demasiado pesada'},413);
   const raw=await req.text();if(raw.length>3000000)return reply(origin,{error:'Imagen demasiado pesada'},413);
   let body;try{body=JSON.parse(raw)}catch{return reply(origin,{error:'Datos inválidos'},400)}

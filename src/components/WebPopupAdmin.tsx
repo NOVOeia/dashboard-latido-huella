@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { supabase } from '../lib/supabase'
+import { dashboardSessionToken } from '../lib/dashboardAuth'
 import { readWebPopup, popupDestination, popupImage } from '../lib/webPopup'
 import type { WebPopupConfig } from '../lib/webPopup'
 
@@ -16,7 +17,6 @@ export function WebPopupAdmin({br,tp,ts,card}:{br:string;tp:string;ts:string;car
  const [file,setFile]=useState<File|null>(null)
  const [objectUrl,setObjectUrl]=useState('')
  const [dimensions,setDimensions]=useState('')
- const [key,setKey]=useState('')
  const [loading,setLoading]=useState(true)
  const [saving,setSaving]=useState(false)
  const [notice,setNotice]=useState('')
@@ -45,14 +45,14 @@ export function WebPopupAdmin({br,tp,ts,card}:{br:string;tp:string;ts:string;car
  const save=async()=>{
   if(!form||saving||lock.current)return
   setError('');setNotice('')
-  if(!key.trim()){setError('Ingresa la clave privada de publicación.');return}
+  if(!dashboardSessionToken()){setError('Tu sesión ha caducado. Cierra sesión y vuelve a ingresar con tu contraseña habitual.');return}
   if(!form.campaign_name.trim()||!form.button_label.trim()||!popupDestination(form)||(!file&&!popupImage(form.image_url))){setError('Completa la campaña, imagen, texto y destino del botón.');return}
   if(form.starts_at&&form.ends_at&&Date.parse(form.starts_at)>=Date.parse(form.ends_at)){setError('La fecha final debe ser posterior a la inicial.');return}
   if(!window.confirm('¿Guardar y publicar esta configuración en la página principal?'))return
   lock.current=true;setSaving(true)
   try{
    const upload=file?{mime:file.type,data:await asBase64(file)}:null
-   const {data,error:invokeError}=await supabase.functions.invoke('web-popup-publish',{headers:{'x-popup-key':key.trim()},body:{config:form,expected_updated_at:form.updated_at,upload}})
+   const {data,error:invokeError}=await supabase.functions.invoke('web-popup-publish',{headers:{'x-dashboard-session':dashboardSessionToken()},body:{config:form,expected_updated_at:form.updated_at,upload}})
    if(invokeError){let message=invokeError.message;try{const result=await (invokeError as any).context?.json();if(result?.error)message=result.error}catch{/* use original error */}throw new Error(message)}
    if(!data?.success||!data?.config)throw new Error(data?.error||'No se confirmó la publicación.')
    setForm(data.config);setFile(null);setDimensions('');setNotice('Cambios guardados. La web leerá esta configuración al volver a cargar.')
@@ -80,7 +80,7 @@ export function WebPopupAdmin({br,tp,ts,card}:{br:string;tp:string;ts:string;car
     <div className="space-y-2"><p className="text-xs font-bold" style={{color:ts}}>Destino del botón</p><div className="flex flex-wrap gap-4 text-sm" style={{color:tp}}>{(['whatsapp','link'] as const).map(type=><label key={type} className="flex items-center gap-2"><input type="radio" checked={form.button_type===type} onChange={()=>patch({button_type:type})}/>{type==='whatsapp'?'WhatsApp':'Enlace web'}</label>)}</div></div>
     {form.button_type==='whatsapp'?<><label className="block text-xs font-bold" style={{color:ts}}>Número internacional (sin + ni espacios)<input className={inputClass+' mt-1'} style={control} inputMode="tel" maxLength={15} placeholder="573052216538" value={form.whatsapp_phone} onChange={e=>patch({whatsapp_phone:e.target.value.replace(/\D/g,'')})}/></label><label className="block text-xs font-bold" style={{color:ts}}>Mensaje predeterminado<textarea className={inputClass+' mt-1'} style={control} rows={3} maxLength={1000} value={form.whatsapp_message} onChange={e=>patch({whatsapp_message:e.target.value})}/></label></>:<label className="block text-xs font-bold" style={{color:ts}}>URL de destino<input className={inputClass+' mt-1'} style={control} type="url" placeholder="https://..." value={form.button_url} onChange={e=>patch({button_url:e.target.value})}/></label>}
     <div><p className="text-xs font-bold mb-2" style={{color:ts}}>Vigencia · Hora de Colombia (UTC−5). Deja vacío para no limitar.</p><div className="grid grid-cols-1 sm:grid-cols-2 gap-2">{(['starts_at','ends_at'] as const).map((k,i)=><label key={k} className="text-xs" style={{color:ts}}>{i?'Finalización':'Inicio'}<input type="datetime-local" className={inputClass+' mt-1'} style={control} value={localDate(form[k])} onChange={e=>patch({[k]:fromLocal(e.target.value)})}/></label>)}</div></div>
-    <label className="block text-xs font-bold" style={{color:ts}}>Clave privada de publicación<input type="password" autoComplete="off" className={inputClass+' mt-1'} style={control} value={key} onChange={e=>setKey(e.target.value)} placeholder="Solo administradores autorizados"/><span className="block mt-1 font-normal">No se guarda en el navegador ni en el repositorio.</span></label>
+    <p className="text-xs" style={{color:ts}}>Los administradores autorizados pueden publicar directamente.</p>
     {error&&<p role="alert" className="text-xs rounded-xl bg-red-500/10 text-red-400 p-3">{error}</p>}
     {notice&&<p role="status" className="text-xs rounded-xl bg-emerald-500/10 text-emerald-500 p-3">{notice}</p>}
     <div className="flex gap-2"><button type="button" onClick={save} disabled={saving} className="flex-1 rounded-xl px-4 py-3 bg-emerald-600 text-white text-sm font-bold disabled:opacity-50">{saving?'Publicando...':'Guardar y publicar cambios'}</button><button type="button" onClick={load} className="px-3 rounded-xl border text-sm" style={{borderColor:br,color:ts}}>Recargar</button></div>

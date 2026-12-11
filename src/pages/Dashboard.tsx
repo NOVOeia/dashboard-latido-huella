@@ -3,6 +3,7 @@ import { SEGMENTS, normalizeEmail, emailIsValid, defaultSegments, buildAudience,
 import type { EmailRecipient } from '../utils/emailAudience.js'
 import { EmailRecipientPicker, groupedContacts, manualRecipient, MAX_PERSONAL_RECIPIENTS } from '../components/EmailRecipientPicker'
 import { WebPopupAdmin } from '../components/WebPopupAdmin'
+import { loginDashboard, restoreDashboard, logoutDashboard, listDashboardAdmins, saveDashboardAdmin } from '../lib/dashboardAuth'
 import ReactDOM from 'react-dom'
 import { motion, AnimatePresence } from 'framer-motion'
 import { supabase } from '../lib/supabase'
@@ -80,7 +81,7 @@ function Modal({children,onClose,wide,full,xl}:{children:React.ReactNode;onClose
 
 // ─── EDIT MODAL — con soporte de imágenes ────────────────────────────────────
 function EditModal({record,table,fields,title,onClose,onSaved}:{record:any;table:string;fields:{key:string;label:string;type?:string;options?:string[]}[];title?:string;onClose:()=>void;onSaved:()=>void}) {
-  const [vals,setVals]=useState<Record<string,any>>(()=>{const v:Record<string,any>={};fields.forEach(f=>{v[f.key]=record[f.key]??''});return v})
+  const [vals,setVals]=useState<Record<string,any>>(()=>{const v:Record<string,any>={};fields.forEach(f=>{v[f.key]=f.key==='password_hash'?'':f.key==='is_active'?String(record[f.key]??true):record[f.key]??''});return v})
   const [saving,setSaving]=useState(false)
   const [result,setResult]=useState<{ok:boolean;msg:string}|null>(null)
   const [uploading,setUploading]=useState<string|null>(null) // key del campo que se está subiendo
@@ -100,7 +101,7 @@ function EditModal({record,table,fields,title,onClose,onSaved}:{record:any;table
 
   const save=async()=>{
     setSaving(true);setResult(null)
-    const {error}=await supabase.from(table).update(vals).eq('id',record.id)
+    const {error}=table==='admin_users'?await saveDashboardAdmin('update',vals,record.id):await supabase.from(table).update(vals).eq('id',record.id)
     setSaving(false)
     if(error){setResult({ok:false,msg:error.message})}
     else{setResult({ok:true,msg:'✓ Guardado'});onSaved();setTimeout(onClose,700)}
@@ -171,7 +172,7 @@ function CreateModal({table,fields,title,defaults,onClose,onSaved}:{table:string
   const [saving,setSaving]=useState(false);const [err,setErr]=useState('')
   const save=async()=>{
     setSaving(true);setErr('')
-    const {error}=await supabase.from(table).insert({...vals,created_at:new Date().toISOString()})
+    const {error}=table==='admin_users'?await saveDashboardAdmin('create',vals):await supabase.from(table).insert({...vals,created_at:new Date().toISOString()})
     setSaving(false)
     if(error){setErr(error.message)}else{onSaved();onClose()}
   }
@@ -2159,11 +2160,9 @@ function LoginScreen({onLogin}:{onLogin:(u:{id:string;email:string;role:string;n
   const [email,setEmail]=useState('');const [pass,setPass]=useState('');const [err,setErr]=useState('');const [loading,setLoading]=useState(false)
   const doLogin=async(e:React.FormEvent)=>{
     e.preventDefault();setLoading(true);setErr('')
-    const {data}=await supabase.from('admin_users').select('*').eq('email',email).eq('password_hash',pass).eq('is_active',true).single()
-    if(data){
-      const u={id:data.id,email:data.email,role:data.role,name:data.full_name}
-      localStorage.setItem('lh_admin',JSON.stringify(u));onLogin(u)
-    }else{setErr('Credenciales incorrectas o usuario inactivo');setLoading(false)}
+    try{const user=await loginDashboard(email,pass);setPass('');onLogin(user)}
+    catch(e){setErr(e instanceof Error?e.message:'No se pudo iniciar sesión.')}
+    finally{setLoading(false)}
   }
   return (
     <div className="min-h-screen flex items-center justify-center" style={{background:'linear-gradient(135deg,#060612,#0a0a1f,#060612)'}}>
@@ -2204,9 +2203,11 @@ function LoginScreen({onLogin}:{onLogin:(u:{id:string;email:string;role:string;n
 
 // ─── DASHBOARD PRINCIPAL ──────────────────────────────────────────────────────
 export function Dashboard() {
-  const [authUser,setAuthUser]=useState<{id:string;email:string;role:string;name:string}|null>(()=>{
-    try{const s=localStorage.getItem('lh_admin');return s?JSON.parse(s):null}catch{return null}
-  })
+  const [authUser,setAuthUser]=useState<{id:string;email:string;role:string;name:string}|null>(null)
+  const [checkingSession,setCheckingSession]=useState(true)
+  useEffect(()=>{let active=true;restoreDashboard().then(user=>{if(active){setAuthUser(user);setCheckingSession(false)}});return()=>{active=false}},[])
+  const signOut=()=>{void logoutDashboard();setAuthUser(null)}
+  const canManage=authUser?.role==='admin'||authUser?.role==='super_admin'
   const [page,setPage]=useState<Page>('home')
   const [dark,setDark]=useState(true)
 
@@ -2281,13 +2282,13 @@ export function Dashboard() {
       supabase.from('public_sponsors').select('*').order('display_order'),
       supabase.from('sports_team_registrations').select('*').is('deleted_at',null).order('created_at',{ascending:false}),
       supabase.from('sports_team_players').select('*').is('deleted_at',null).order('player_index'),
-      supabase.from('admin_users').select('*').order('created_at',{ascending:false}),
+      listDashboardAdmins(),
       supabase.from('registration_attendees').select('*').order('attendee_index'),
     ])
     if(a.data)setRegs5k(a.data);if(b.data)setPets(b.data);if(c.data)setExpositores(c.data)
     if(d.data)setToldos(d.data);if(e.data)setSponsors(e.data);if(f.data)setSponsorItems(f.data)
     if(g.data)setPublicSponsors(g.data);if(h.data)setTeams(h.data);if(i.data)setPlayers(i.data)
-    if(j.data)setAdminUsers(j.data);if(k.data)setAttendees(k.data)
+    setAdminUsers(j.data||[]);if(k.data)setAttendees(k.data)
     setLoading(false)
   },[])
 
@@ -2370,6 +2371,7 @@ export function Dashboard() {
   )
   const efPago=[{key:'status',label:'Estado',options:['paid','pending_payment','declined','voided']},{key:'payment_method',label:'Forma de pago',options:PM},{key:'wompi_transaction_id',label:'ID TX Wompi'}]
 
+  if(checkingSession)return <div className="min-h-screen flex items-center justify-center bg-[#0d0d1f] text-white text-sm">Verificando sesión...</div>
   if(!authUser) return <LoginScreen onLogin={u=>setAuthUser(u)}/>
 
   // Staff role — solo ve el validador QR
@@ -2380,7 +2382,7 @@ export function Dashboard() {
           <img src={LOGO_URL} className="h-7" alt=""/>
           <span className="text-xs font-bold" style={{color:ts}}>Staff · {authUser.name}</span>
         </div>
-        <button onClick={()=>setAuthUser(null)} className="text-xs px-3 py-1 rounded-lg border" style={{color:ts,borderColor:br}}>Salir</button>
+        <button onClick={signOut} className="text-xs px-3 py-1 rounded-lg border" style={{color:ts,borderColor:br}}>Salir</button>
       </div>
       <StaffPage user={authUser} dark={dark} br={br} tp={tp} ts={ts} card={card}/>
     </div>
@@ -2400,7 +2402,7 @@ export function Dashboard() {
           </div>
         </div>
         <nav className="p-3 flex-1 overflow-y-auto">
-          {navItems.map((n,idx)=>
+          {navItems.filter(n=>!n||canManage||!['web','admin','emails'].includes(n.id)).map((n,idx)=>
             n===null
               ?<div key={idx} className="my-2" style={{borderTop:'1px solid rgba(255,255,255,0.08)'}}/>
               :(
@@ -2424,7 +2426,7 @@ export function Dashboard() {
             <div className="w-7 h-7 rounded-full bg-emerald-500/30 flex items-center justify-center text-xs font-bold text-emerald-400">{authUser.name.charAt(0)}</div>
             <div><div className="text-xs font-bold text-white">{authUser.name}</div><div className="text-xs" style={{color:'#10b981'}}>{authUser.role}</div></div>
           </div>
-          <button onClick={()=>{localStorage.removeItem('lh_admin');setAuthUser(null)}}
+          <button onClick={signOut}
             className="w-full text-xs py-1.5 rounded-lg text-center" style={{color:'rgba(255,255,255,0.35)',border:'1px solid rgba(255,255,255,0.08)'}}>
             Cerrar sesión
           </button>
@@ -3136,11 +3138,11 @@ export function Dashboard() {
                 )}
 
                 {/* ADMINISTRACIÓN */}
-                {page==='admin'&&(
+                {page==='admin'&&canManage&&(
                   <div>
                     <div className="flex items-center justify-between mb-6">
                       <h1 className="text-2xl font-black" style={{color:tp}}>👥 Administración</h1>
-                      <AddBtn label="Nuevo usuario" onClick={()=>setCreateM({table:'admin_users',fields:[{key:'full_name',label:'Nombre completo',required:true},{key:'email',label:'Email',type:'email',required:true},{key:'password_hash',label:'Contraseña',required:true},{key:'role',label:'Rol',options:['super_admin','admin','viewer','staff']}],title:'Nuevo usuario del panel',defaults:{is_active:true}})}/>
+                      <AddBtn label="Nuevo usuario" onClick={()=>setCreateM({table:'admin_users',fields:[{key:'full_name',label:'Nombre completo',required:true},{key:'email',label:'Email',type:'email',required:true},{key:'password_hash',label:'Contraseña',type:'password',required:true},{key:'role',label:'Rol',options:authUser.role==='super_admin'?['super_admin','admin','viewer','staff']:['admin','viewer','staff']}],title:'Nuevo usuario del panel',defaults:{is_active:true}})}/>
                     </div>
                     <div className="grid grid-cols-2 gap-5">
                       <div className="rounded-2xl overflow-hidden" style={{background:card,border:`1px solid ${br}`}}>
@@ -3163,7 +3165,7 @@ export function Dashboard() {
                                   {u.role}
                                 </span>
                                 <div className={`w-2 h-2 rounded-full ${u.is_active?'bg-emerald-500':'bg-red-500'}`}/>
-                                <Btn icon="✏️" color="bg-white/5 text-gray-400 hover:bg-white/10" onClick={()=>setEditM({record:u,table:'admin_users',fields:[{key:'full_name',label:'Nombre'},{key:'email',label:'Email'},{key:'password_hash',label:'Contraseña'},{key:'role',label:'Rol',options:['super_admin','admin','viewer','staff']},{key:'is_active',label:'Activo',options:['true','false']}],title:'Editar usuario'})}/>
+                                {(authUser.role==='super_admin'||u.role!=='super_admin')&&<Btn icon="✏️" color="bg-white/5 text-gray-400 hover:bg-white/10" onClick={()=>setEditM({record:u,table:'admin_users',fields:[{key:'full_name',label:'Nombre'},{key:'email',label:'Email'},{key:'password_hash',label:'Nueva contraseña (vacío = conservar)',type:'password'},{key:'role',label:'Rol',options:authUser.role==='super_admin'?['super_admin','admin','viewer','staff']:['admin','viewer','staff']},{key:'is_active',label:'Activo',options:['true','false']}],title:'Editar usuario'})}/>}
                               </div>
                             </div>
                           ))}
@@ -3271,8 +3273,8 @@ export function Dashboard() {
                   </div>
                 )}
 
-                {page==='emails'&&<EmailsPage dark={dark} br={br} tp={tp} ts={ts} card={card}/>}
-                {page==='web'&&<WebPopupAdmin br={br} tp={tp} ts={ts} card={card}/>}
+                {page==='emails'&&canManage&&<EmailsPage dark={dark} br={br} tp={tp} ts={ts} card={card}/>}
+                {page==='web'&&canManage&&<WebPopupAdmin br={br} tp={tp} ts={ts} card={card}/>}
                 {page==='staff'&&<StaffPage user={authUser} dark={dark} br={br} tp={tp} ts={ts} card={card}/>}
                 {page==='papelera'&&<PapeleraPage dark={dark} br={br} tp={tp} ts={ts} card={card} onHardDelete={(r:any,t:string)=>setHardDeleteM({record:r,table:t})} onRestore={fetchAll}/>}
 
